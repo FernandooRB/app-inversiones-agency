@@ -90,6 +90,8 @@ def analyze_exposure(assets, weights, metadata, components=None, *, as_of=None):
     weights = validate_weights(weights, len(assets))
     rows = []
     for asset, weight in zip(assets, weights, strict=True):
+        if weight <= 0:
+            continue
         meta = metadata.get(asset, {})
         kind = meta.get("Tipo", "Sin clasificar")
         if kind not in ASSET_KINDS:
@@ -105,6 +107,7 @@ def analyze_exposure(assets, weights, metadata, components=None, *, as_of=None):
                     {
                         "Instrumento": asset,
                         "Componente": item["Componente"],
+                        "Origen": "Componente de fondo",
                         "Peso": float(weight * item["Peso"]),
                         "Emisor": item["Emisor"],
                         "EmisorID": item.get("EmisorID", ""),
@@ -124,6 +127,7 @@ def analyze_exposure(assets, weights, metadata, components=None, *, as_of=None):
                 {
                     "Instrumento": asset,
                     "Componente": asset,
+                    "Origen": "Directa",
                     "Peso": float(weight),
                     **{key: meta[key] for key in ("Emisor", "Sector", "Pais", "Moneda", "Fuente")},
                     "Fecha": meta.get("Fecha", "Declarada"),
@@ -139,6 +143,7 @@ def analyze_exposure(assets, weights, metadata, components=None, *, as_of=None):
                 {
                     "Instrumento": asset,
                     "Componente": UNKNOWN,
+                    "Origen": UNKNOWN,
                     "Peso": float(weight * missing),
                     **dict.fromkeys(("Emisor", "Sector", "Pais", "Moneda"), UNKNOWN),
                     "Fecha": "",
@@ -155,8 +160,11 @@ def analyze_exposure(assets, weights, metadata, components=None, *, as_of=None):
     # Preserve display names while grouping verified catalogue IDs across aliases.
     detail["ClaveEmisor"] = ("ID: " + detail["EmisorID"]).where(detail["EmisorID"].ne(""), detail["Emisor"])
     aggregates["Emisor"] = detail.groupby("ClaveEmisor")["Peso"].sum().sort_values(ascending=False)
-    dated = pd.to_datetime(detail["Fecha"], errors="coerce")
-    detail["AntiguedadDias"] = ((pd.Timestamp(as_of or date.today()) - dated).dt.days).astype("Int64")
+    cutoff = as_of or date.today()
+    detail["AntiguedadDias"] = pd.array([
+        (cutoff - date.fromisoformat(value)).days if value not in {"", "Declarada"} else None
+        for value in detail["Fecha"]
+    ], dtype="Int64")
     known = detail[detail["Cubierto"]]
     counts = known.groupby("ClaveEmisor")["Instrumento"].nunique()
     overlap = (
@@ -174,3 +182,16 @@ def analyze_exposure(assets, weights, metadata, components=None, *, as_of=None):
         "aggregates": aggregates,
         "overlap": overlap,
     }
+
+
+def compare_exposure(current, selected, dimension):
+    """Compare weights on the full invested base, including the uncovered portion."""
+    table = pd.concat(
+        {
+            "Conservar": current["aggregates"][dimension],
+            "Alternativa": selected["aggregates"][dimension],
+        },
+        axis=1,
+    ).fillna(0.0)
+    table["Cambio (pp)"] = 100 * (table["Alternativa"] - table["Conservar"])
+    return table.sort_values(["Alternativa", "Conservar"], ascending=False).rename_axis(dimension)

@@ -64,13 +64,24 @@ def test_account_demo_calculates_only_on_request_and_pdf_is_lazy(monkeypatch):
     next(item for item in app.button if item.label == "Generar PDF de esta ejecución").click().run()
     assert not app.exception
     assert not app.error
-    pdf = app.session_state["_account_flow"]["completed"]["pdf"]
+    pdf = app.session_state["_account_flow"]["completed"]["pdf"].content
     assert pdf.startswith(b"%PDF")
     bundle = downloads["Descargar paquete para retomar"]
     manifest, _, _ = account_workflow.read_run_bundle(bundle)
     with ZipFile(BytesIO(bundle)) as archive:
         assert archive.read("report.pdf") == pdf
     assert manifest["run_id"] == completed["run_id"]
+    assert len(calls) == 1
+    next(item for item in app.selectbox if item.label == "Alternativa que deseas revisar").set_value(
+        "Pesos iguales"
+    ).run()
+    assert not app.exception and not app.error
+    assert any("Proyección de Pesos iguales" in item.value for item in app.markdown)
+    assert not any(item.label == "Trayectoria de la alternativa" for item in app.selectbox)
+    changed = downloads["Descargar paquete para retomar"]
+    assert account_workflow.read_run_bundle(changed)[0]["summary"]["selected_alternative"] == "Pesos iguales"
+    with ZipFile(BytesIO(changed)) as archive:
+        assert "report.pdf" not in archive.namelist()
     assert len(calls) == 1
     next(item for item in app.number_input if item.label == "Tasa libre de riesgo MXN · % anual").set_value(
         4.0

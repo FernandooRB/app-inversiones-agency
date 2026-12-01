@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from cryptography.fernet import Fernet
+from pypdf import PdfReader
 
 from account_demo import demo_account
 from account_workflow import (
@@ -24,7 +25,7 @@ from analysis_session import analysis_key, session_compute
 from case_workspace import CaseStore, Principal
 from model_estimation import estimate_moments
 from portfolio_core import PortfolioError
-from portfolio_exposure import analyze_exposure, read_components
+from portfolio_exposure import analyze_exposure, compare_exposure, read_components
 from simulation import simulate_portfolio_paths
 
 
@@ -131,14 +132,14 @@ def test_run_roundtrip_is_deterministic_binds_account_and_contains_inputs(accoun
         result["alternatives"][2].metrics.weights, reproduced["alternatives"][2].metrics.weights
     )
     pdf = account_pdf(result, settings, run_id=manifest["run_id"])
-    assert pdf.startswith(b"%PDF")
+    assert pdf.content.startswith(b"%PDF")
     with_pdf, report_bundle = make_run_bundle(files, settings, metadata, result, pdf=pdf)
     assert read_run_bundle(report_bundle)[0]["report_sha256"] == with_pdf["report_sha256"]
     with ZipFile(BytesIO(report_bundle)) as archive:
-        assert archive.read("report.pdf") == pdf
+        assert archive.read("report.pdf") == pdf.content
 
 
-@pytest.mark.parametrize("change", ["input", "summary", "extra_path"])
+@pytest.mark.parametrize("change", ["input", "summary", "selection", "coverage", "extra_path"])
 def test_run_rejects_corruption_and_unexpected_members(account, change):
     files, metadata, settings = account
     result = run_account_analysis(files, settings, metadata)
@@ -149,9 +150,14 @@ def test_run_rejects_corruption_and_unexpected_members(account, change):
             value = original.read(name)
             if change == "input" and name == "inputs/holdings":
                 value = value.replace(b"40000", b"50000")
-            if change == "summary" and name == "run.json":
+            if change in {"summary", "selection", "coverage"} and name == "run.json":
                 payload = json.loads(value)
-                payload["summary"]["positions"]["SIM-A"] = 1
+                if change == "summary":
+                    payload["summary"]["positions"]["SIM-A"] = 1
+                elif change == "selection":
+                    payload["summary"]["selected_alternative"] = "Conservar"
+                elif change == "coverage":
+                    payload["summary"]["exposure_by_alternative"]["Conservar"]["coverage"] = 1
                 value = json.dumps(payload).encode()
             changed.writestr(name, value)
         if change == "extra_path":
@@ -193,6 +199,76 @@ def test_exposure_combines_direct_and_indirect_and_preserves_unknown(account):
     future = files["components"].replace(settings.as_of.encode(), b"2099-01-01")
     with pytest.raises(PortfolioError):
         read_components(future, settings.assets)
+
+
+def test_alternative_exposure_uses_its_own_weights_and_keeps_uncovered_capital(account):
+    files, metadata, settings = account
+    result = run_account_analysis(files, settings, metadata)
+    views = result["exposures"]
+    assert views.keys() == {item.name for item in result["alternatives"]}
+    assert views["Conservar"] is result["exposure"]
+    equal = views["Pesos iguales"]
+    # Equally weighted A, B, and fund F that owns 60% A, 30% B, and 10% undisclosed.
+    assert equal["aggregates"]["Emisor"].to_dict() == pytest.approx({
+        "Emisor ficticio A": 1.6 / 3, "Emisor ficticio B": 1.3 / 3, "Sin cobertura": 0.1 / 3,
+    })
+    assert equal["coverage"] == pytest.approx(29 / 30)
+    comparison = compare_exposure(views["Conservar"], equal, "Emisor")
+    assert comparison.loc["Emisor ficticio A", "Cambio (pp)"] == pytest.approx(100 * (1.6 / 3 - 0.58))
+
+
+def test_two_funds_and_direct_exposure_respect_disclosed_dates_and_zero_weights():
+    basis = {
+        "Emisor": "Emisor A", "EmisorID": "SIM-ID-A", "Sector": "Ejemplo", "Pais": "México",
+        "Moneda": "MXN", "Fuente": "Ejemplo ficticio", "Fecha": "20260120",
+    }
+    metadata = {
+        "A": dict(basis, Tipo="Acción"), "F1": {"Tipo": "ETF/Fondo"}, "F2": {"Tipo": "ETF/Fondo"},
+    }
+    components = pd.DataFrame([
+        dict(basis, Fondo="F1", Componente="A1", Peso=0.5, Emisor="Alias A", Fecha="2026-01-20"),
+        dict(basis, Fondo="F2", Componente="A2", Peso=0.2, Fecha="2025-10-01"),
+    ])
+    cut = date(2026, 1, 21)
+    current = analyze_exposure(["A", "F1", "F2"], [0.2, 0.5, 0.3], metadata, components, as_of=cut)
+    replacement = analyze_exposure(["A", "F1", "F2"], [0.7, 0.3, 0], metadata, components, as_of=cut)
+    assert current["overlap"].loc["ID: SIM-ID-A", "Peso"] == pytest.approx(0.51)
+    assert current["overlap"].loc["ID: SIM-ID-A", "Vehiculos"] == 3
+    assert current["fresh_coverage_90_days"] == pytest.approx(0.45)
+    assert replacement["overlap"].loc["ID: SIM-ID-A", "Vehiculos"] == 2
+    assert replacement["coverage"] == pytest.approx(0.85)
+    assert set(replacement["detail"]["Origen"]) == {"Directa", "Componente de fondo", "Sin cobertura"}
+
+
+def test_bundle_saves_selected_exposure_view_and_coverage(account):
+    files, metadata, settings = account
+    result = run_account_analysis(files, settings, metadata)
+    pdf = account_pdf(result, settings, run_id="a" * 32, selected="Pesos iguales")
+    pages = PdfReader(BytesIO(pdf.content)).pages
+    report = " ".join("\n".join(page.extract_text() for page in pages).split())
+    assert "Exposición de Pesos iguales" in report and "cobertura 96.7%" in report
+    assert "Mayor peso conocido por emisor: Emisor ficticio A (53.3%)" in report
+    with pytest.raises(PortfolioError, match="alternativa seleccionada"):
+        make_run_bundle(files, settings, metadata, result, pdf=pdf, selected="Conservar")
+    _, bundle = make_run_bundle(files, settings, metadata, result, pdf=pdf, selected="Pesos iguales")
+    manifest, inputs, restored = read_run_bundle(bundle)
+    assert manifest["summary"]["selected_alternative"] == "Pesos iguales"
+    coverage = manifest["summary"]["exposure_by_alternative"]["Pesos iguales"]["coverage"]
+    assert coverage == pytest.approx(29 / 30)
+    assert inputs == files and restored == settings
+    # A v1 run created before the feature can omit the two new fields.
+    legacy = BytesIO()
+    with ZipFile(BytesIO(bundle)) as original, ZipFile(legacy, "w", ZIP_DEFLATED) as older:
+        for name in original.namelist():
+            payload = original.read(name)
+            if name == "run.json":
+                content = json.loads(payload)
+                del content["summary"]["selected_alternative"]
+                del content["summary"]["exposure_by_alternative"]
+                del content["exposure_view_sha256"]
+                payload = json.dumps(content).encode()
+            older.writestr(name, payload)
+    assert read_run_bundle(legacy.getvalue())[1] == files
 
 
 def test_fixed_fees_reduce_wealth_exactly_and_record_unpaid_fees():
