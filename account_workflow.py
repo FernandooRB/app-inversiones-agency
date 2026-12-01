@@ -28,7 +28,7 @@ from portfolio_core import (
     portfolio_statistics,
     validate_weights,
 )
-from portfolio_exposure import analyze_exposure, read_components, validate_metadata
+from portfolio_exposure import UNKNOWN, analyze_exposure, read_components, validate_metadata
 from price_quality import assess_price_quality
 from price_upload import read_adjusted_price_csv
 from reporting import (
@@ -79,6 +79,14 @@ def _json(value):
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
     ).encode()
+
+
+@dataclass(frozen=True)
+class AccountReport:
+    content: bytes
+    run_id: str
+    result_key: str
+    selected: str
 
 
 @dataclass(frozen=True)
@@ -286,6 +294,8 @@ def run_account_analysis(files, settings, metadata, *, session=None):
         alternatives = []
         costs, table, goals = [], [], []
         simulations = {}
+        exposures = {}
+        cutoff = date.fromisoformat(settings.as_of)
         for name, weights in (
             ("Conservar", current),
             ("Cambio parcial", partial),
@@ -301,6 +311,7 @@ def run_account_analysis(files, settings, metadata, *, session=None):
             )
             risk = calculate_risk_metrics(model.returns, weights)
             alternatives.append(PortfolioAlternative(name, metrics, risk))
+            exposures[name] = analyze_exposure(settings.assets, weights, metadata, components, as_of=cutoff)
             cost = (
                 estimate_implementation_cost(
                     settings.assets,
@@ -391,9 +402,7 @@ def run_account_analysis(files, settings, metadata, *, session=None):
                     }
                 )
         issues = assess_price_quality(prices)
-        exposure = analyze_exposure(
-            settings.assets, current, metadata, components, as_of=date.fromisoformat(settings.as_of)
-        )
+        exposure = exposures["Conservar"]
         pending = [
             "Revisión humana del expediente y de los documentos originales",
             "Contraste independiente de precios no aportado en este recorrido",
@@ -403,7 +412,7 @@ def run_account_analysis(files, settings, metadata, *, session=None):
         if not settings.costs_confirmed:
             pending.append("Tarifario sin confirmar; los costos faltantes no se suponen cero")
         if exposure["coverage"] < 1 - 1e-8:
-            pending.append(f"Exposición sin cobertura: {1 - exposure['coverage']:.1%}")
+            pending.append(f"Exposición sin cobertura al conservar: {1 - exposure['coverage']:.1%}")
         if (date.fromisoformat(settings.as_of) - prices.index[-1].date()).days > 7:
             pending.append("Último precio con más de 7 días respecto al corte")
         if issues:
@@ -413,6 +422,7 @@ def run_account_analysis(files, settings, metadata, *, session=None):
         return {
             "code_sha256": version,
             "calculated_at": datetime.now(UTC).isoformat(),
+            "settings": settings,
             "model": model,
             "holdings": holdings,
             "prices": prices,
@@ -425,6 +435,7 @@ def run_account_analysis(files, settings, metadata, *, session=None):
             "goals": pd.DataFrame(goals),
             "simulations": simulations,
             "exposure": exposure,
+            "exposures": exposures,
             "pending": pending,
             "quality_issues": issues,
             "key": key,
@@ -435,7 +446,19 @@ def run_account_analysis(files, settings, metadata, *, session=None):
 
 
 def account_pdf(result, settings, *, run_id, selected="Mínima volatilidad"):
+    if settings != result["settings"]:
+        raise PortfolioError("Los supuestos del PDF deben coincidir con los de la ejecución.")
     simulation = result["simulations"].get(selected)
+    exposure = result["exposures"][selected]
+    issuers = exposure["aggregates"]["Emisor"].drop(index=UNKNOWN, errors="ignore")
+    concentration = (
+        f"Mayor peso conocido por emisor: {issuers.index[0]} ({issuers.iloc[0]:.1%}). "
+        if not issuers.empty else "Sin emisores con exposición documentada. "
+    )
+    exposure_source = (
+        f"Exposición de {selected} al {settings.as_of}: cobertura {exposure['coverage']:.1%} de posiciones "
+        f"invertidas, sin cobertura {max(0.0, 1 - exposure['coverage']):.1%}. {concentration}"
+    )
     report = (
         SimulationReport(
             selected,
@@ -451,7 +474,7 @@ def account_pdf(result, settings, *, run_id, selected="Mínima volatilidad"):
         if simulation
         else None
     )
-    return create_comparison_pdf_report(
+    content = create_comparison_pdf_report(
         settings.assets,
         result["prices"].index.min().date(),
         result["prices"].index.max().date(),
@@ -462,6 +485,7 @@ def account_pdf(result, settings, *, run_id, selected="Mínima volatilidad"):
         observations=len(result["model"].returns),
         quotes=dict.fromkeys(settings.assets, "MXN"),
         data_source=f"Ejecución {run_id}. {result['rights'].source}. {result['model'].moments.description}. "
+        f"{exposure_source}"
         "Cartera al corte, no rendimiento realizado. La meta incluye efectivo externo sin rendimiento; "
         "el efectivo está exento de cargo proporcional. "
         f"Meta {settings.goal_amount:,.2f} MXN {'de hoy' if settings.goal_real else 'nominales'}, "
@@ -489,6 +513,7 @@ def account_pdf(result, settings, *, run_id, selected="Mínima volatilidad"):
         executive_summary=True,
         objective=settings.objective or None,
     )
+    return AccountReport(content, run_id, result["key"], selected)
 
 
 def make_run_bundle(
@@ -503,6 +528,7 @@ def make_run_bundle(
     run_id=None,
     import_review=None,
     pdf=None,
+    selected="Mínima volatilidad",
 ):
     if (case_id is None) != (account_id is None):
         raise PortfolioError("Vincula expediente y cuenta juntos.")
@@ -510,7 +536,16 @@ def make_run_bundle(
         raise PortfolioError(
             "Los insumos o supuestos cambiaron después del cálculo; ejecuta el análisis otra vez."
         )
-    run_id = run_id or uuid4().hex
+    if selected not in result["exposures"]:
+        raise PortfolioError("Selecciona una alternativa de la ejecución para guardar el paquete.")
+    run_id = run_id or (pdf.run_id if isinstance(pdf, AccountReport) else uuid4().hex)
+    if pdf is not None and (
+        not isinstance(pdf, AccountReport)
+        or (pdf.run_id, pdf.result_key, pdf.selected) != (run_id, result["key"], selected)
+        or not pdf.content.startswith(b"%PDF")
+    ):
+        raise PortfolioError("El PDF debe pertenecer a esta ejecución y a la alternativa seleccionada.")
+    report_sha = sha256(pdf.content).hexdigest() if pdf is not None else None
     manifest = {
         "schema_version": RUN_VERSION,
         "run_id": run_id,
@@ -545,6 +580,11 @@ def make_run_bundle(
             "drift_tolerance": settings.drift_tolerance,
             "pending": result["pending"],
             "exposure_coverage": result["exposure"]["coverage"],
+            "selected_alternative": selected,
+            "exposure_by_alternative": {
+                name: {key: view[key] for key in ("coverage", "identity_coverage", "fresh_coverage_90_days")}
+                for name, view in result["exposures"].items()
+            },
             "comparison": result["comparison"]
             .astype(object)
             .where(pd.notna(result["comparison"]), None)
@@ -555,8 +595,11 @@ def make_run_bundle(
             .to_dict(orient="records"),
         },
         "client_delivery_allowed": False,
-        "report_sha256": sha256(pdf).hexdigest() if pdf is not None else None,
+        "report_sha256": report_sha,
     }
+    manifest["exposure_view_sha256"] = analysis_key(
+        run_id, selected, manifest["summary"]["exposure_by_alternative"], report_sha,
+    )
     manifest = json.loads(_json(manifest))
     stream = BytesIO()
     with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
@@ -564,9 +607,9 @@ def make_run_bundle(
             ZipInfo("run.json", (1980, 1, 1, 0, 0, 0)), _json(manifest), compress_type=ZIP_DEFLATED
         )
         if pdf is not None:
-            if not isinstance(pdf, bytes) or not pdf.startswith(b"%PDF"):
-                raise PortfolioError("El reporte no tiene formato PDF.")
-            archive.writestr(ZipInfo("report.pdf", (1980, 1, 1, 0, 0, 0)), pdf, compress_type=ZIP_DEFLATED)
+            archive.writestr(
+                ZipInfo("report.pdf", (1980, 1, 1, 0, 0, 0)), pdf.content, compress_type=ZIP_DEFLATED,
+            )
         for name, value in sorted(files.items()):
             if name not in INPUT_NAMES or not isinstance(value, bytes):
                 raise PortfolioError("El paquete contiene un insumo no admitido.")
@@ -631,6 +674,21 @@ def read_run_bundle(contents, *, case_id=None, account_id=None):
                 raise ValueError
             for weights in summary["weights"].values():
                 validate_weights(weights, len(settings.assets))
+            if (
+                {"selected_alternative", "exposure_by_alternative"}.intersection(summary)
+                or "exposure_view_sha256" in manifest
+            ):
+                selected = summary["selected_alternative"]
+                exposure = summary["exposure_by_alternative"]
+                if (
+                    selected not in summary["weights"]
+                    or not isinstance(exposure, dict)
+                    or exposure.keys() != summary["weights"].keys()
+                    or manifest["exposure_view_sha256"] != analysis_key(
+                        manifest["run_id"], selected, exposure, report_sha,
+                    )
+                ):
+                    raise ValueError
             expected_reference = dict(
                 zip(settings.assets, summary["weights"][settings.tracking_reference], strict=True)
             )

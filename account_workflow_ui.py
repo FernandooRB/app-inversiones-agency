@@ -28,7 +28,7 @@ from data_rights import RIGHTS_COLUMNS, read_data_rights_csv
 from holdings import read_current_holdings_csv
 from model_estimation import METHOD_LABELS
 from portfolio_core import PortfolioError, normalize_tickers
-from portfolio_exposure import ASSET_KINDS, COMPONENT_COLUMNS
+from portfolio_exposure import ASSET_KINDS, COMPONENT_COLUMNS, compare_exposure
 
 
 def _context():
@@ -92,6 +92,7 @@ def _load(flow, manifest, files, settings, bundle):
         import_review=manifest.get("import_review"),
         loaded_manifest=manifest,
         demo=settings.objective == "Demostración ficticia",
+        selected_alternative=manifest["summary"].get("selected_alternative"),
     )
     with ZipFile(BytesIO(bundle)) as archive:
         flow["archived_pdf"] = archive.read("report.pdf") if "report.pdf" in archive.namelist() else None
@@ -657,6 +658,18 @@ def _results(flow, store, principal, state, account):
             st.write("• " + pending)
     if not settings.costs_confirmed:
         st.caption("Tarifario pendiente: costos desconocidos y metas brutas quedan identificados.")
+    alternatives = [item.name for item in result["alternatives"]]
+    preferred = flow.get("selected_alternative")
+    default = preferred if preferred in alternatives else "Mínima volatilidad"
+    selected = st.selectbox(
+        "Alternativa que deseas revisar", alternatives,
+        index=alternatives.index(default),
+        key="account_selected_" + completed["run_id"],
+    )
+    flow["selected_alternative"] = selected
+    pdf = completed.get("pdf")
+    if pdf is not None and pdf.selected != selected:
+        completed.pop("pdf")
     tabs = st.tabs(
         ["Alternativas y costos", "Exposición", "Meta", "Cortes y archivo"],
         key="account_result_tabs_" + completed["run_id"],
@@ -667,14 +680,7 @@ def _results(flow, store, principal, state, account):
             hide_index=True,
             width="stretch",
         )
-        selected = st.selectbox(
-            "Alternativa que deseas revisar",
-            [item.name for item in result["alternatives"]],
-            index=2,
-            key="account_selected_" + completed["run_id"],
-        )
         alternative = next(item for item in result["alternatives"] if item.name == selected)
-        flow["selected_alternative"] = selected
         st.dataframe(
             pd.DataFrame(
                 {
@@ -696,22 +702,39 @@ def _results(flow, store, principal, state, account):
             "parcial puede conservar concentraciones previas."
         )
     with tabs[1]:
-        exposure = result["exposure"]
-        st.write(f"**Cobertura de exposición: {exposure['coverage']:.1%}** del capital analizado")
+        exposure = result["exposures"][selected]
+        current = result["exposure"]
+        st.write(f"**Exposición de {selected}**")
+        st.caption(f"Corte {settings.as_of} · peso sobre posiciones invertidas · alternativas teóricas")
+        st.write(
+            f"**Cobertura {exposure['coverage']:.1%}** · "
+            f"sin cobertura {max(0.0, 1 - exposure['coverage']):.1%} · "
+            f"al conservar {current['coverage']:.1%} cubierta"
+        )
         st.caption(
             f"Emisor con ID estable: {exposure['identity_coverage']:.1%} · "
             f"clasificación con antigüedad máxima de 90 días: {exposure['fresh_coverage_90_days']:.1%}"
         )
         dimension = st.selectbox("Agrupar exposición", ["Emisor", "Sector", "Pais", "Moneda"])
+        comparison = compare_exposure(current, exposure, dimension)
         st.dataframe(
-            exposure["aggregates"][dimension].rename("Peso de cartera").reset_index(),
+            comparison.reset_index().style.format({
+                "Conservar": "{:.2%}", "Alternativa": "{:.2%}", "Cambio (pp)": "{:+.2f}",
+            }),
             hide_index=True,
             width="stretch",
         )
-        st.write("**Emisores presentes a través de varios instrumentos**")
-        st.dataframe(exposure["overlap"].reset_index(), hide_index=True, width="stretch")
+        st.caption("El cambio se expresa en puntos porcentuales. Sin ID estable se usa el nombre declarado.")
+        if not exposure["overlap"].empty:
+            with st.expander("Emisores presentes en varios instrumentos"):
+                st.dataframe(
+                    exposure["overlap"].reset_index().style.format({"Peso": "{:.2%}"}),
+                    hide_index=True, width="stretch",
+                )
         with st.expander("Componentes y procedencia"):
-            st.dataframe(exposure["detail"], hide_index=True, width="stretch")
+            st.dataframe(
+                exposure["detail"].style.format({"Peso": "{:.2%}"}), hide_index=True, width="stretch",
+            )
     with tabs[2]:
         if result["goals"].empty:
             st.info("Define un monto objetivo en Meta y flujos y vuelve a analizar.")
@@ -730,9 +753,14 @@ def _results(flow, store, principal, state, account):
                 hide_index=True,
                 width="stretch",
             )
-            if result["simulations"]:
-                choice = st.selectbox("Trayectoria de la alternativa", list(result["simulations"]))
-                bands = result["simulations"][choice].bands().set_index("Mes")
+            st.markdown(f"**Proyección de {selected}**")
+            st.caption(
+                f"Aportación mensual {settings.monthly_contribution:,.2f} MXN · "
+                f"retiro mensual {settings.monthly_withdrawal:,.2f} MXN · "
+                f"inflación anual {settings.inflation_rate:.1%}"
+            )
+            if selected in result["simulations"]:
+                bands = result["simulations"][selected].bands().set_index("Mes")
                 bands = bands.drop(columns=["Capital aportado"])
                 if settings.goal_real:
                     bands = bands.div((1 + settings.inflation_rate) ** (bands.index.to_numpy() / 12), axis=0)
@@ -746,6 +774,8 @@ def _results(flow, store, principal, state, account):
                     bands,
                     color=["#a3a3a3", "#1d5fbf", "#737373", "#141414"],
                 )
+            else:
+                st.info("El efectivo externo de esta alternativa es insuficiente para sus costos iniciales.")
             st.caption(
                 "Una alternativa sin efectivo suficiente para sus costos queda sin simulación. "
                 "Los supuestos de flujos y tarifas "
@@ -755,18 +785,18 @@ def _results(flow, store, principal, state, account):
         st.caption("Genera el PDF antes de descargar o guardar el paquete para incluirlo.")
         if st.button("Generar PDF de esta ejecución"):
             completed["pdf"] = account_pdf(result, settings, run_id=completed["run_id"], selected=selected)
-        manifest, bundle = make_run_bundle(
-            completed["files"],
-            settings,
-            completed["metadata"],
-            result,
-            case_id=state["id"] if state and account else None,
-            account_id=account,
-            profile=completed["profile"],
-            run_id=completed["run_id"],
-            import_review=completed["import_review"],
-            pdf=completed.get("pdf"),
-        )
+        case_id = state["id"] if state and account else None
+        pdf = completed.get("pdf")
+        bundle_key = analysis_key(case_id, account, selected, pdf)
+        if completed.get("bundle_key") != bundle_key:
+            completed["bundle"] = make_run_bundle(
+                completed["files"], settings, completed["metadata"], result,
+                case_id=case_id, account_id=account, profile=completed["profile"],
+                run_id=completed["run_id"], import_review=completed["import_review"],
+                pdf=pdf, selected=selected,
+            )
+            completed["bundle_key"] = bundle_key
+        manifest, bundle = completed["bundle"]
         if store and state and account and principal.role in {"ADMIN", "ANALYST"}:
             saved = any(is_run(item["name"], completed["run_id"]) for item in state.get("artifacts", []))
             if st.button("Guardar ejecución y sus insumos cifrados", disabled=saved):
@@ -782,8 +812,8 @@ def _results(flow, store, principal, state, account):
                 st.rerun()
             if saved:
                 st.caption(
-                    "Esta ejecución ya está guardada. Recalcular con otros supuestos crea una "
-                    "ejecución nueva."
+                    "El expediente conserva la selección y el PDF del momento en que guardaste. "
+                    "La descarga refleja la selección visible. Recalcular crea una ejecución nueva."
                 )
             earlier = run_options(state, account, excluding=completed["run_id"])
             if earlier:
@@ -807,10 +837,10 @@ def _results(flow, store, principal, state, account):
             "El paquete descargado contiene los insumos y debe custodiarse como el "
             "documento original. En Expedientes se conserva cifrado."
         )
-        if completed.get("pdf"):
+        if pdf is not None:
             st.download_button(
                 "Descargar comparativo de cuenta PDF",
-                completed["pdf"],
+                pdf.content,
                 f"comparativo_{completed['run_id']}.pdf",
                 "application/pdf",
                 on_click="ignore",
@@ -860,6 +890,7 @@ def render_account_workflow():
             )
             flow.pop("loaded_manifest", None)
             flow.pop("archived_pdf", None)
+            flow.pop("selected_alternative", None)
             st.rerun()
         if flow["demo"]:
             st.info(
@@ -882,6 +913,8 @@ def render_account_workflow():
             loaded = flow["loaded_manifest"]
             st.caption(f"Recuperado: {loaded['run_id'][:12]}. Recalcular creará otra ejecución.")
             with st.expander("Resumen de la ejecución recuperada"):
+                if archived_choice := loaded["summary"].get("selected_alternative"):
+                    st.caption(f"Alternativa archivada: {archived_choice}.")
                 st.dataframe(
                     _comparison_view(pd.DataFrame(loaded["summary"].get("comparison", []))),
                     hide_index=True,

@@ -131,6 +131,7 @@ def test_cloud_cutoff_can_reopen_before_midnight_in_mexico(monkeypatch):
     from test_operations_comparison import flow, proposal_case
     from test_operations_policy import policy
 
+    import account_demo
     import operations_review as review
     import transaction_ledger as ledger_clock
     from operations_proposal import portable_proposal
@@ -145,15 +146,16 @@ def test_cloud_cutoff_can_reopen_before_midnight_in_mexico(monkeypatch):
         def now(cls, tz=None):
             return cls(2026, 11, 27, 1, tzinfo=UTC).astimezone(tz)
 
-    origin, ledger = proposal(True)
-    entry = proposal_case(flow.__wrapped__(), linked=True)
-    entry["inputs"]["date"] = entry["inputs"]["strategy"]["as_of"] = "2026-11-27"
-
     # Build the package on the UTC server, then open it on a computer still on the previous day.
     class CloudDate(date):
         @classmethod
         def today(cls):
             return cls(2026, 11, 27)
+
+    monkeypatch.setattr(account_demo, "date", CloudDate)
+    origin, ledger = proposal(True)
+    entry = proposal_case(flow.__wrapped__(), linked=True)
+    entry["inputs"]["date"] = entry["inputs"]["strategy"]["as_of"] = "2026-11-27"
 
     monkeypatch.setattr(ledger_clock, "datetime", CloudTime, raising=False)
     monkeypatch.setattr(ledger_clock, "date", CloudDate)

@@ -77,7 +77,9 @@ Puedes declarar tipo, emisor, sector, país, moneda económica y fuente de cada 
 
 La exposición agrega pesos directos e indirectos por emisor, sector, país y moneda, y muestra emisores presentes mediante varios instrumentos. La agregación requiere identificadores/nombres de emisor consistentes en las fuentes declaradas; no los resuelve contra un registro externo. Cotizar en MXN no determina por sí solo la exposición económica.
 
-La demostración tiene 97% de cobertura y 3% desconocido para comprobar que una cobertura parcial no se interpreta como diversificación adicional.
+Usa **Alternativa que deseas revisar** para comparar la exposición de esa alternativa con **Conservar**. La tabla muestra ambos pesos y el cambio en puntos porcentuales. Cada alternativa calcula su propia cobertura sobre las posiciones invertidas. El efectivo externo se muestra por separado en la proyección de la meta. En **Componentes y procedencia** puedes distinguir posiciones directas, componentes de fondos y peso sin cobertura, con las fechas y fuentes aportadas.
+
+En la demostración, al conservar, el emisor A suma 58.00% entre su posición directa y el fondo. Con pesos iguales suma 53.33%, un cambio de −4.67 puntos porcentuales. La cobertura pasa de 97.0% a 96.7%.
 
 ## Metas y Monte Carlo
 
@@ -87,7 +89,7 @@ La meta incluye posiciones y efectivo externo después del costo inicial confirm
 
 No se simulan impuestos ni cargos por las operaciones futuras que podrían requerir esos flujos. Si el tarifario está sin confirmar, la simulación queda identificada como bruta. La frecuencia de alcanzar la meta, el déficit y los retiros no cubiertos son resultados del modelo y sus supuestos.
 
-El gráfico y la meta usan las mismas unidades: nominales o pesos de hoy. Las alternativas usan la misma muestra, método, flujos y semilla. La meta no modifica automáticamente la asignación.
+El gráfico y la meta usan las mismas unidades: nominales o pesos de hoy. Las alternativas usan la misma muestra, método, flujos y semilla. El selector común aplica a la exposición, la trayectoria y el PDF. Cuando falta efectivo para los costos iniciales, la alternativa queda sin trayectoria. La meta no modifica automáticamente la asignación.
 
 ## Guardar, retomar y comparar cortes
 
@@ -97,6 +99,9 @@ En el expediente se adjunta cifrado y vinculado a la cuenta. Si generas el PDF a
 de guardar o descargar, queda dentro del paquete actualizado en esa misma
 interacción, con su huella, y puede descargarse al retomar. Adjuntarlo crea una revisión
 nueva e invalida las revisiones anteriores conforme a la operación existente.
+Al cambiar de alternativa, genera el PDF de esa selección. El ZIP conserva la alternativa
+seleccionada y las coberturas de la ejecución. Al retomar se recupera la preferencia y se
+renueva la confirmación antes de recalcular. Los paquetes anteriores siguen siendo legibles.
 Recalcular crea una ejecución nueva; no sobrescribe la anterior. Los permisos se
 vuelven a comprobar al acceder al expediente o archivo.
 
