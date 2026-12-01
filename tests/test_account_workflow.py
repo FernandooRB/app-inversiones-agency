@@ -248,6 +248,8 @@ def test_bundle_saves_selected_exposure_view_and_coverage(account):
     report = " ".join("\n".join(page.extract_text() for page in pages).split())
     assert "Exposición de Pesos iguales" in report and "cobertura 96.7%" in report
     assert "Mayor peso conocido por emisor: Emisor ficticio A (53.3%)" in report
+    with pytest.raises(PortfolioError, match="supuestos del PDF"):
+        account_pdf(result, replace(settings, monthly_contribution=500), run_id=pdf.run_id)
     with pytest.raises(PortfolioError, match="alternativa seleccionada"):
         make_run_bundle(files, settings, metadata, result, pdf=pdf, selected="Conservar")
     _, bundle = make_run_bundle(files, settings, metadata, result, pdf=pdf, selected="Pesos iguales")

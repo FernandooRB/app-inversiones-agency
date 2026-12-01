@@ -422,6 +422,7 @@ def run_account_analysis(files, settings, metadata, *, session=None):
         return {
             "code_sha256": version,
             "calculated_at": datetime.now(UTC).isoformat(),
+            "settings": settings,
             "model": model,
             "holdings": holdings,
             "prices": prices,
@@ -445,6 +446,8 @@ def run_account_analysis(files, settings, metadata, *, session=None):
 
 
 def account_pdf(result, settings, *, run_id, selected="Mínima volatilidad"):
+    if settings != result["settings"]:
+        raise PortfolioError("Los supuestos del PDF deben coincidir con los de la ejecución.")
     simulation = result["simulations"].get(selected)
     exposure = result["exposures"][selected]
     issuers = exposure["aggregates"]["Emisor"].drop(index=UNKNOWN, errors="ignore")
